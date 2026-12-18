@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import argparse
+from email.headerregistry import Address
+from email.errors import HeaderParseError
 import hashlib
 import html
 import ipaddress
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -18,6 +21,10 @@ ROOT = Path(__file__).parent
 DB_PATH = Path(os.environ.get("AUTH_DB", ROOT / "auth.sqlite3"))
 SESSION_SECONDS = 60 * 60 * 24 * 7
 PBKDF2_ROUNDS = 310_000
+LOGIN_ATTEMPT_LIMIT = 5
+LOGIN_WINDOW_SECONDS = 15 * 60
+MAX_PASSWORD_LENGTH = 128
+DOMAIN_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 def connect():
@@ -47,6 +54,11 @@ def initialize():
                 expires_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                bucket_key TEXT PRIMARY KEY,
+                attempts INTEGER NOT NULL,
+                window_started_at INTEGER NOT NULL
+            );
             """
         )
 
@@ -66,6 +78,67 @@ def password_matches(password, saved):
         return False
 
 
+DUMMY_PASSWORD_HASH = password_digest(secrets.token_urlsafe(24))
+
+
+def normalize_email(value):
+    value = value.strip()
+    if not value or len(value) > 254 or any(char.isspace() or ord(char) < 33 or ord(char) == 127 for char in value):
+        return None
+    try:
+        address = Address(addr_spec=value)
+        local = address.username
+        domain = address.domain.encode("idna").decode("ascii").lower()
+    except (HeaderParseError, UnicodeError, ValueError):
+        return None
+    labels = domain.split(".")
+    if (
+        not local
+        or len(local.encode("utf-8")) > 64
+        or len(domain) > 253
+        or len(local.encode("utf-8")) + len(domain) + 1 > 254
+        or any(not DOMAIN_LABEL.fullmatch(label) for label in labels)
+    ):
+        return None
+    return f"{local}@{domain}".lower()
+
+
+def login_bucket_key(client_ip, email):
+    return hashlib.sha256(f"{client_ip}\0{email}".encode("utf-8")).hexdigest()
+
+
+def reserve_login_attempt(bucket_key, now=None):
+    now = int(time.time()) if now is None else now
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "DELETE FROM login_attempts WHERE window_started_at<=?",
+            (now - LOGIN_WINDOW_SECONDS,),
+        )
+        row = db.execute(
+            "SELECT attempts, window_started_at FROM login_attempts WHERE bucket_key=?",
+            (bucket_key,),
+        ).fetchone()
+        if row and row["attempts"] >= LOGIN_ATTEMPT_LIMIT:
+            return max(1, row["window_started_at"] + LOGIN_WINDOW_SECONDS - now)
+        if row:
+            db.execute(
+                "UPDATE login_attempts SET attempts=attempts+1 WHERE bucket_key=?",
+                (bucket_key,),
+            )
+        else:
+            db.execute(
+                "INSERT INTO login_attempts(bucket_key,attempts,window_started_at) VALUES(?,1,?)",
+                (bucket_key, now),
+            )
+    return 0
+
+
+def clear_login_attempts(bucket_key):
+    with connect() as db:
+        db.execute("DELETE FROM login_attempts WHERE bucket_key=?", (bucket_key,))
+
+
 def secure_cookie_for_host(host):
     if os.environ.get("COOKIE_SECURE") == "1":
         return True
@@ -77,10 +150,10 @@ def secure_cookie_for_host(host):
 
 def create_admin():
     name = input("Admin name: ").strip()
-    email = input("Admin email: ").strip().lower()
+    email = normalize_email(input("Admin email: "))
     password = getpass("Admin password (at least 12 characters): ")
-    if not name or "@" not in email or len(password) < 12:
-        raise SystemExit("Name, valid email, and a password of at least 12 characters are required.")
+    if not name or not email or not 12 <= len(password) <= MAX_PASSWORD_LENGTH:
+        raise SystemExit("Name, valid email, and a password of 12 to 128 characters are required.")
     initialize()
     try:
         with connect() as db:
@@ -198,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(auth_card("Tạo tài khoản", "Bắt đầu với tài khoản cá nhân của bạn.",
                 '<form method="post" action="/register"><label>Họ và tên<input name="name" autocomplete="name" required maxlength="80"></label>'
                 '<label>Email<input name="email" type="email" autocomplete="email" required maxlength="254"></label>'
-                '<label>Mật khẩu<input name="password" type="password" autocomplete="new-password" minlength="10" required></label>'
+                '<label>Mật khẩu<input name="password" type="password" autocomplete="new-password" minlength="10" maxlength="128" required></label>'
                 '<button class="primary">Tạo tài khoản <span>→</span></button></form>',
                 '<p class="switch">Đã có tài khoản? <a href="/login">Đăng nhập</a></p>'))
         elif path in ("/login", "/admin/login"):
@@ -207,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
             action = "/admin/login" if admin else "/login"
             self.send(auth_card(label, "Đăng nhập để tiếp tục an toàn.",
                 f'<form method="post" action="{action}"><label>Email<input name="email" type="email" autocomplete="username" required maxlength="254"></label>'
-                '<label>Mật khẩu<input name="password" type="password" autocomplete="current-password" required></label>'
+                '<label>Mật khẩu<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>'
                 f'<button class="primary">Đăng nhập <span>→</span></button></form>',
                 ('<p class="switch">Chưa có tài khoản? <a href="/register">Đăng ký</a></p>' if not admin else '<p class="switch">Khu vực dành riêng cho quản trị viên.</p>')))
         elif path == "/dashboard":
@@ -244,24 +317,41 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute("DELETE FROM sessions WHERE token_hash=?", (hashlib.sha256(morsel.value.encode()).hexdigest(),))
             self.redirect("/login")
         elif path in ("/login", "/admin/login"):
-            email = data.get("email", "").strip().lower()
+            email = normalize_email(data.get("email", ""))
+            password = data.get("password", "")
             admin_login = path.startswith("/admin")
+            if not email:
+                if len(password) <= MAX_PASSWORD_LENGTH:
+                    password_matches(password, DUMMY_PASSWORD_HASH)
+                self.send(auth_card("Không thể đăng nhập", "Email hoặc mật khẩu không chính xác.",
+                    f'<form method="post" action="{path}"><label>Email<input name="email" type="email" required maxlength="254"></label><label>Mật khẩu<input name="password" type="password" maxlength="128" required></label><button class="primary">Thử lại <span>→</span></button></form>'))
+                return
+            bucket_key = login_bucket_key(self.client_address[0], email)
+            retry_after = reserve_login_attempt(bucket_key)
+            if retry_after:
+                self.send(auth_card("Tạm thời bị giới hạn", "Bạn đã thử đăng nhập quá nhiều lần. Vui lòng chờ rồi thử lại.",
+                    f'<form method="post" action="{path}"><label>Email<input name="email" type="email" required maxlength="254" value="{esc(email)}"></label><label>Mật khẩu<input name="password" type="password" maxlength="128" required></label><button class="primary">Thử lại <span>→</span></button></form>'),
+                    429, extra_headers=(("Retry-After", str(retry_after)),))
+                return
             with connect() as db:
                 user = db.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
-            valid = user and user["active"] and password_matches(data.get("password", ""), user["password_hash"])
+            saved_hash = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+            password_valid = len(password) <= MAX_PASSWORD_LENGTH and password_matches(password, saved_hash)
+            valid = bool(user and user["active"] and password_valid)
             valid = valid and (user["role"] == "admin" if admin_login else user["role"] == "user")
             if not valid:
                 self.send(auth_card("Không thể đăng nhập", "Email hoặc mật khẩu không chính xác.",
-                    f'<form method="post" action="{path}"><label>Email<input name="email" type="email" required value="{esc(email)}"></label><label>Mật khẩu<input name="password" type="password" required></label><button class="primary">Thử lại <span>→</span></button></form>'))
+                    f'<form method="post" action="{path}"><label>Email<input name="email" type="email" required maxlength="254" value="{esc(email)}"></label><label>Mật khẩu<input name="password" type="password" maxlength="128" required></label><button class="primary">Thử lại <span>→</span></button></form>'))
                 return
+            clear_login_attempts(bucket_key)
             _, header = self.make_session(user["id"])
             self.redirect("/admin" if admin_login else "/dashboard", header)
             return
         elif path == "/register":
-            name, email, password = data.get("name", "").strip(), data.get("email", "").strip().lower(), data.get("password", "")
-            if not name or len(name) > 80 or "@" not in email or len(email) > 254 or len(password) < 10:
-                self.send(auth_card("Kiểm tra lại thông tin", "Vui lòng nhập tên, email hợp lệ và mật khẩu từ 10 ký tự.",
-                    '<form method="post" action="/register"><label>Họ và tên<input name="name" required maxlength="80"></label><label>Email<input name="email" type="email" required></label><label>Mật khẩu<input name="password" type="password" minlength="10" required></label><button class="primary">Tạo tài khoản</button></form>'), 400)
+            name, email, password = data.get("name", "").strip(), normalize_email(data.get("email", "")), data.get("password", "")
+            if not name or len(name) > 80 or not email or not 10 <= len(password) <= MAX_PASSWORD_LENGTH:
+                self.send(auth_card("Kiểm tra lại thông tin", "Vui lòng nhập tên, email hợp lệ và mật khẩu từ 10 đến 128 ký tự.",
+                    '<form method="post" action="/register"><label>Họ và tên<input name="name" required maxlength="80"></label><label>Email<input name="email" type="email" required maxlength="254"></label><label>Mật khẩu<input name="password" type="password" minlength="10" maxlength="128" required></label><button class="primary">Tạo tài khoản</button></form>'), 400)
                 return
             try:
                 with connect() as db:
@@ -270,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
                     user_id = cursor.lastrowid
             except sqlite3.IntegrityError:
                 self.send(auth_card("Email đã được sử dụng", "Hãy đăng nhập hoặc dùng một địa chỉ email khác.",
-                    '<form method="post" action="/register"><label>Họ và tên<input name="name" required maxlength="80"></label><label>Email<input name="email" type="email" required></label><label>Mật khẩu<input name="password" type="password" minlength="10" required></label><button class="primary">Thử lại</button></form>'), 409)
+                    '<form method="post" action="/register"><label>Họ và tên<input name="name" required maxlength="80"></label><label>Email<input name="email" type="email" required maxlength="254"></label><label>Mật khẩu<input name="password" type="password" minlength="10" maxlength="128" required></label><button class="primary">Thử lại</button></form>'), 409)
                 return
             _, header = self.make_session(user_id)
             self.redirect("/dashboard", header)
