@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import html
+import ipaddress
 import os
 import secrets
 import sqlite3
@@ -63,6 +64,15 @@ def password_matches(password, saved):
         return secrets.compare_digest(candidate, digest_hex)
     except (ValueError, TypeError):
         return False
+
+
+def secure_cookie_for_host(host):
+    if os.environ.get("COOKIE_SECURE") == "1":
+        return True
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() != "localhost"
 
 
 def create_admin():
@@ -163,7 +173,7 @@ class Handler(BaseHTTPRequestHandler):
                 "INSERT INTO sessions(token_hash,user_id,csrf_token,expires_at) VALUES(?,?,?,?)",
                 (hashlib.sha256(token.encode()).hexdigest(), user_id, csrf, int(time.time()) + SESSION_SECONDS),
             )
-        secure = "; Secure" if os.environ.get("COOKIE_SECURE") == "1" else ""
+        secure = "; Secure" if self.server.secure_cookie else ""
         cookie = f"session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}{secure}"
         return csrf, ("Set-Cookie", cookie)
 
@@ -293,6 +303,7 @@ def main():
         create_admin()
         return
     server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.secure_cookie = secure_cookie_for_host(args.host)
     print(f"An Tâm is available at http://{args.host}:{args.port}")
     try:
         server.serve_forever()
